@@ -2,6 +2,8 @@ package com.gathin.tvhome;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -44,8 +46,6 @@ import java.util.Set;
  *
  * With home_long_press_home set, it takes every Home press, so one held past the long-press timeout opens this launcher
  * instead of Android's ALL_APPS action, which nothing answers once the stock launcher is disabled (Philips TPM191E).
- * An app_keys hold entry for Home (hold:KEYCODE_HOME:notifications) then runs on a held press, and a tap still opens Home
- * (or runs Home's own tap entry, when app_keys has one).
  *
  * Enable over adb:
  *   settings put secure enabled_accessibility_services com.gathin.tvhome/.HomeKeyService
@@ -72,16 +72,8 @@ public class HomeKeyService extends AccessibilityService {
     private BroadcastReceiver unlockReceiver;
     /** The stock launcher's HOME activities (stock_home_redirect), disabled ones included. */
     private final Set<String> stockHome = new HashSet<>();
-    /** Categories a vendor home may declare instead of CATEGORY_HOME; Coocaa OS uses the last two (#1351). */
-    static final String[] STOCK_HOME_CATEGORIES = {
-            Intent.CATEGORY_HOME,
-            "android.intent.category.HOME.CC",
-            "android.intent.category.HOME.CC_MAIN",
-    };
-    /** stock_home_redirect, the stock launcher's package. */
+    /** Package named by stock_home_redirect, so the usage poll can look it up again after it returns. */
     private String stockHomePackage = "";
-    /** Until this uptime a stock home window is one opened on purpose (voice search results), not a revived home. */
-    private long stockDeepLinkUntil;
     /** power_on_home: the Live TV package to send back to Home, empty when off; armed until this uptime or a key. */
     private String powerOnLiveTv = "";
     private long powerOnUntil;
@@ -102,22 +94,75 @@ public class HomeKeyService extends AccessibilityService {
     private boolean steppingOut;
     /** The bound helper, so the opt-in broadcast can arm it without waiting for a new connection. */
     static HomeKeyService running;
-    /** true: Restart row opens com.android.tv.settings About page instead of GLOBAL_ACTION_POWER_DIALOG (#4932). */
-    static boolean powerMenuViaSettings;
+    /** Android 6: PatchWall sends no window event, so usage stats are polled once a second. */
+    private boolean foregroundPollStarted;
+    private boolean foregroundPollStopped;
+    private int foregroundTicks;
+    private static final long FOREGROUND_POLL_MS = 1000;
+    private static final long FOREGROUND_LOOKBACK_MS = 10_000;
+    /** Uptime window power_on_home counts as "at power-on". bootTakeover() uses the bind instead: this set reports
+     *  no boot counter, so an uptime-based test cannot tell a reboot from a wake. */
+    private static final long BOOT_WINDOW_MS = 60_000L;
+    /**
+     * Set when a tile for stock_home_redirect is tapped: the stock launcher was opened on purpose, so Home stays
+     * out of the way until the user leaves it. There is no time limit — the owner works inside PatchWall. It is
+     * cleared as soon as any other activity comes to the front, or when this launcher is resumed again.
+     */
+    static volatile boolean stockHomePassthrough;
+    /** When the stock launcher was opened on purpose; its own entry is ignored below this point plus a margin. */
+    private static volatile long stockHomeEnteredAt;
+    /** When the task switcher was put up from the long press, so its own resume is not read as a Home press. */
+    private static volatile long recentsShownAt;
+
+    static void enterStockHome() {
+        stockHomePassthrough = true;
+        stockHomeEnteredAt = System.currentTimeMillis();
+    }
+
+    /**
+     * Ends the pass-through. Ignored while the entry is still in flight: bringing the stock launcher up resumes
+     * this launcher for a moment on the way, and that must not be read as the owner coming back.
+     */
+    static void leaveStockHome() {
+        if (System.currentTimeMillis() - stockHomeEnteredAt < ENTRY_GRACE_MS) return;
+        stockHomePassthrough = false;
+    }
+
+    /** How long after the entry a resume of this launcher still counts as part of the entry itself. */
+    private static final long ENTRY_GRACE_MS = 2500;
+
+    /** The bound service instance, so a tile can ask Android to deliver HOME without starting a guarded activity. */
+    private static volatile HomeKeyService live;
+
+    /**
+     * Brings the stock launcher to the front the way the remote does. performGlobalAction(HOME) is the system
+     * delivering the key itself, so the firmware hands it to whichever process it treats as home (PatchWall)
+     * without needing com.mitv.tvhome.permission.HOME_STATE, which only the firmware holds and which blocks any
+     * explicit start of its launcher activity. Returns false when the service is not bound, so callers can fall
+     * back to an explicit intent.
+     */
+    static boolean goToStockHome() {
+        HomeKeyService service = live;
+        if (service == null) return false;
+        service.performGlobalAction(GLOBAL_ACTION_HOME);
+        return true;
+    }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         running = this;
+        live = this;
+        watchHomeKey();
         settingsScancodes = getResources().getIntArray(R.array.settings_key_scancodes);
         // The service is directBootAware: Android 11 skips a service that is not while the user is still
         // locked at boot, writes accessibility_enabled=0 and, on TCL G03 firmware, never binds it after the
         // unlock. Config.load reads credential-protected storage, so wait for the unlock before reading it.
-        UserManager users = getSystemService(UserManager.class);
-        if (users.isUserUnlocked()) {
+        if (userUnlocked()) {
             loadConfig();
             return;
         }
+        UserManager users = getSystemService(UserManager.class);
         unlockReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
@@ -127,10 +172,17 @@ public class HomeKeyService extends AccessibilityService {
         };
         registerReceiver(unlockReceiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
         // The unlock may have happened between the check and the registration.
-        if (users.isUserUnlocked()) {
+        if (userUnlocked()) {
             stopWaitingForUnlock();
             loadConfig();
         }
+    }
+
+    /** Android 6 has no direct-boot lock. isUserUnlocked is Android 7. */
+    private boolean userUnlocked() {
+        if (android.os.Build.VERSION.SDK_INT < 24) return true;
+        UserManager users = getSystemService(UserManager.class);
+        return users == null || users.isUserUnlocked();
     }
 
     private void stopWaitingForUnlock() {
@@ -150,11 +202,13 @@ public class HomeKeyService extends AccessibilityService {
     @Override
     public void onDestroy() {
         if (running == this) running = null;
-        handler.removeCallbacks(recheckRedirect);
-        handler.removeCallbacks(stockHomeBack);
+        if (live == this) live = null;
         RemoteKeys.frontPackage = "";
         RemoteKeys.release(this);
         stopWaitingForUnlock();
+        stopWatchingHomeKey();
+        foregroundPollStopped = true;
+        handler.removeCallbacks(foregroundCheck);
         if (screenOnReceiver != null) unregisterReceiver(screenOnReceiver);
         if (standbyExit != null) {
             try {
@@ -166,6 +220,56 @@ public class HomeKeyService extends AccessibilityService {
         if (gamepads != null) gamepads.stop();
         if (consumeVolumeKeys) VolumeKeys.stop();
         super.onDestroy();
+    }
+
+    /**
+     * The window manager closes system dialogs on every Home press with reason "homekey", and this firmware hands
+     * the key itself to the front window instead of letting the accessibility filter see it. That broadcast is the
+     * only signal that survives inside the stock launcher, whose own Home press does not even produce a usage
+     * event because it is already the foreground activity. Guarded by the pass-through and delayed, so a long press
+     * that brings up the task switcher is not mistaken for a short one.
+     */
+    private BroadcastReceiver watcher;
+    private static final long HOMEKEY_SETTLE_MS = 800;
+
+    private final Runnable homekeyCheck = new Runnable() {
+        @Override
+        public void run() {
+            // The entry itself is performed with a HOME action, which raises the same broadcast: skip that one.
+            if (System.currentTimeMillis() - stockHomeEnteredAt < ENTRY_GRACE_MS) return;
+            // A long press raises "recentapps" and is filtered out in the watcher, but the firmware also closes
+            // system dialogs with "homekey" when its own panel is up: leave the task switcher alone.
+            if (System.currentTimeMillis() - recentsShownAt < 3000) return;
+            // A short Home press. Nothing else produces this reason, so it means "back to this launcher" wherever
+            // the key was pressed — inside PatchWall, inside an app PatchWall opened, in an input, in this launcher.
+            // No front-activity test here: the usage record lags by a second or two, and testing it let a Home
+            // press in another app fall through and leave the owner on PatchWall.
+            stockHomePassthrough = false;
+            openHome();
+        }
+    };
+
+    private void watchHomeKey() {
+        if (watcher != null) return;
+        watcher = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String reason = intent.getStringExtra("reason");
+                if (!"homekey".equals(reason)) return;
+                // Not guarded by the pass-through: the firmware also routes a Home press made in another app
+                // straight to PatchWall, and that press has to come back here too.
+                handler.removeCallbacks(homekeyCheck);
+                handler.postDelayed(homekeyCheck, HOMEKEY_SETTLE_MS);
+            }
+        };
+        registerReceiver(watcher, new IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
+    }
+
+    private void stopWatchingHomeKey() {
+        if (watcher == null) return;
+        unregisterReceiver(watcher);
+        watcher = null;
+        handler.removeCallbacks(homekeyCheck);
     }
 
     /** Some TCL boards never wake from the remote while this helper stays bound with the screen off. */
@@ -218,24 +322,10 @@ public class HomeKeyService extends AccessibilityService {
         stockHome.clear();
         stockHomePackage = config.stockHomeRedirect;
         if (!config.stockHomeRedirect.isEmpty()) {
-            // Coocaa OS declares its home under HOME.CC / HOME.CC_MAIN and never under CATEGORY_HOME, so a
-            // CATEGORY_HOME-only lookup comes back empty and the whole redirect silently does nothing (#1351).
-            for (String category : STOCK_HOME_CATEGORIES) {
-                Intent home = new Intent(Intent.ACTION_MAIN).addCategory(category).setPackage(config.stockHomeRedirect);
-                for (ResolveInfo ri : getPackageManager().queryIntentActivities(home, PackageManager.MATCH_DISABLED_COMPONENTS)) {
-                    stockHome.add(ri.activityInfo.name);
-                }
+            Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(config.stockHomeRedirect);
+            for (ResolveInfo ri : getPackageManager().queryIntentActivities(home, PackageManager.MATCH_DISABLED_COMPONENTS)) {
+                stockHome.add(ri.activityInfo.name);
             }
-            // The activity the firmware actually shows at boot may declare no home category at all; on Coocaa
-            // it is named only by persist.service.homepage.cls, paired with persist.service.homepage.pkg
-            // (#1351). Add it only when that package is the stock package: the class itself
-            // (com.coocaa.homepage.vast.HomePageActivity) does not start with the stock package
-            // (com.tianci.movieplatform), so a class-prefix check would miss it.
-            String bootHome = bootHomeActivity(
-                    systemProperty("persist.service.homepage.pkg"),
-                    systemProperty("persist.service.homepage.cls"),
-                    config.stockHomeRedirect);
-            if (!bootHome.isEmpty()) stockHome.add(bootHome);
         }
         // power_on_home, off by default. Not with boot_to_live_tv, or with Live TV picked as the Open on start app:
         // those open Live TV on purpose at boot.
@@ -253,15 +343,21 @@ public class HomeKeyService extends AccessibilityService {
         }
         // home_key_service.xml subscribes to no events, so the redirects ask for window changes only when one is on.
         AccessibilityServiceInfo info = getServiceInfo();
-        if (info != null && (!stockHome.isEmpty() || !powerOnLiveTv.isEmpty() || watchFront)) {
+        // Window changes: stock home coming back, and this TV's long-press Home, which the firmware
+        // handles itself (CloudEntryActivity) before the key ever reaches this filter.
+        if (info != null) {
             info.eventTypes |= AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
-            // setServiceInfo() rewrites flags and drops the XML's flagRequestFilterKeyEvents, so a
-            // key_filter build that also uses a window-watching redirect loses key filtering (gear/app
-            // keys stop reaching the helper). Re-assert the filter flag here when key_filter is on.
-            if (config.keyFilter) info.flags |= AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
             setServiceInfo(info);
         }
-        if (!stockHome.isEmpty() || !powerOnLiveTv.isEmpty()) probeAtBoot();
+        if (!stockHome.isEmpty()) bootTakeover();
+        // MiTV4-ANSM0 (Android 6): the stock home comes up without an accessibility window event.
+        // Usage stats still name the activity in front. Without the permission the poll stops itself.
+        if (Build.VERSION.SDK_INT <= 23 && !foregroundPollStarted) {
+            foregroundPollStarted = true;
+            handler.postDelayed(foregroundCheck, FOREGROUND_POLL_MS);
+        }
+        // Upstream's probeAtBoot() here is dropped on purpose: it counts boots with Settings.Global BOOT_COUNT,
+        // which this set answers with null, so it would never fire. bootTakeover() above counts from the bind.
         armStandbyExit();
         holdAppKeys = RemoteKeys.parseHoldAppKeys(config.appKeys);
         holdAppScancodes = RemoteKeys.parseHoldAppScancodes(config.appKeys);
@@ -299,13 +395,11 @@ public class HomeKeyService extends AccessibilityService {
                 holdAppScancodes.get(event.getScanCode()))) return true;
         // A keycode app_keys entry with a tap target wins over the Settings keycodes (InputKeyService opens it too, and
         // RemoteKeys answers a press once), but not over a button named in settings_key_scancodes. A hold-only entry
-        // leaves the tap to Settings and still runs its hold, and with home_long_press_home one on Home leaves the tap to Home.
+        // leaves the tap to Settings and still runs its hold.
         boolean settingsKey = isSettingsKey(event);
         String tap = inFront(appKeys, frontAppKeys, event.getKeyCode());
         String hold = holdAppKeys.get(event.getKeyCode());
-        boolean homeHold = holdOnlyHome(homeLongPressHome, event.getKeyCode(), tap, hold);
-        if (!homeHold && (!settingsKey || (tap != null && !isSettingsScancode(event)))
-                && RemoteKeys.handle(this, event, tap, hold)) {
+        if ((!settingsKey || (tap != null && !isSettingsScancode(event))) && RemoteKeys.handle(this, event, tap, hold)) {
             return true;
         }
         // The stock launcher handled the remote's Settings button; with it disabled the button does nothing.
@@ -326,24 +420,26 @@ public class HomeKeyService extends AccessibilityService {
             }
             return true;
         }
-        // home_long_press_home: Android never sees the Home key, so a held press cannot turn into ALL_APPS. A hold-only
-        // app_keys entry runs on a held press instead (the system's panel, say), and a tap opens Home as before. Which
-        // of the two a press was is RemoteKeys' answer: the event's own down time can be another key's, and an UP sent
-        // before HOLD_MS can arrive after the hold ran.
+        // home_long_press_home: Android never sees the Home key, so a held press cannot turn into ALL_APPS.
         if (homeLongPressHome && event.getKeyCode() == KeyEvent.KEYCODE_HOME) {
-            if (homeHold) {
-                RemoteKeys.handle(this, event, null, hold);
-                if (RemoteKeys.held(event)) return true;
-            }
             if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openHome();
             return true;
         }
-        if (event.getKeyCode() == KeyEvent.KEYCODE_HOME && !stockHome.isEmpty()) {
-            redirectHomeKey(event);
-            return false;
+        int code = event.getKeyCode();
+        // Consume Home. Returning it to this firmware starts 云服务同步 on a long press, because the
+        // stock launcher that used to open all apps is gone. A short press opens Home; a long press
+        // opens the app library (the same list as 我的应用).
+        if (code != KeyEvent.KEYCODE_HOME && code != KeyEvent.KEYCODE_ALL_APPS) return false;
+        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+            if (isShortPress(event.getDownTime(), event.getEventTime(), ViewConfiguration.getLongPressTimeout())) {
+                // An explicit press of Home always means "back to this launcher", even from the stock one.
+                leaveStockHome();
+                openHome();
+            } else {
+                // Long press: the task switcher, where the running apps can be seen and cleared.
+                performGlobalAction(GLOBAL_ACTION_RECENTS);
+            }
         }
-        if (event.getKeyCode() != KeyEvent.KEYCODE_ALL_APPS) return false;
-        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openHome();
         return true;
     }
 
@@ -374,109 +470,34 @@ public class HomeKeyService extends AccessibilityService {
             openHome();
             return;
         }
-        // stock_home_redirect: the firmware turned the stock launcher back on and its home screen came up.
-        CharSequence pkg = event.getPackageName(), cls = event.getClassName();
-        if (stockHome.isEmpty() || pkg == null || cls == null) return;
-        long now = SystemClock.elapsedRealtime();
-        String window = pkg.toString();
-        if (stockHome.contains(cls.toString())) {
-            // Google TV shows voice search results in launcherx's HomeActivity, reached through the Assistant and
-            // launcherx's own LauncherDeepLink; sending that back here lost the results. Such a window stays.
-            boolean onPurpose = deepLinked(now, stockDeepLinkUntil);
-            // launcherx reports HomeActivity two or three times as the results page settles; the whole burst stays,
-            // and a later one (Home pressed on the results page) is sent back as usual.
-            if (onPurpose) stockDeepLinkUntil = Math.min(stockDeepLinkUntil, now + DEEP_LINK_BURST_MS);
-            handler.removeCallbacks(stockHomeBack);
-            if (onPurpose) {
-                // The results page is what the person asked for: no second look either.
-                otherWindowSinceRedirect = true;
-            } else {
-                // Not at once: the Assistant can bring the stock home up a few ms before the app it was asked to
-                // open (YouTube), and Home started then would cover that app. Another app's screen in between
-                // cancels it.
-                handler.postDelayed(stockHomeBack, STOCK_HOME_DELAY_MS);
+        CharSequence cls = event.getClassName();
+        if (cls == null) return;
+        String name = cls.toString();
+        // Long-press Home on this firmware opens Xiaomi cloud sync instead of a task switcher. Turn that screen
+        // into the task switcher the owner asked for: it lists the running apps and can clear them all.
+        if (name.endsWith("CloudEntryActivity")) {
+            recentsShownAt = System.currentTimeMillis();
+            // The task switcher is now the front surface, so Home takes over again once it is dismissed.
+            leaveStockHome();
+            performGlobalAction(GLOBAL_ACTION_RECENTS);
+            return;
+        }
+        // stock_home_redirect: while the stock launcher was opened on purpose, leave it alone. Another app (or a
+        // system panel such as the task switcher) coming to the front means the owner has moved on, so Home
+        // takes over again from there.
+        if (stockHomePassthrough) {
+            CharSequence from = event.getPackageName();
+            String pkg = from == null ? "" : from.toString();
+            if (!pkg.isEmpty() && !pkg.equals(stockHomePackage) && !pkg.equals(getPackageName())
+                    && !pkg.equals("android") && !pkg.startsWith("com.android.systemui")) {
+                stockHomePassthrough = false;
             }
-        } else if (opensStockHome(window, stockHomePackage) && (ASSISTANT_PACKAGE.equals(window) || isActivity(pkg, cls))) {
-            stockDeepLinkUntil = now + DEEP_LINK_WINDOW_MS;
-            handler.removeCallbacks(stockHomeBack);
-            otherWindowSinceRedirect = true;
-        } else if (!isOwnHome(pkg, cls) && !isStockHomePanel(pkg, cls)) {
-            // Any other window (an app, a panel, the quick panel): the person moved on, so no second look.
-            otherWindowSinceRedirect = true;
-            // Only another app's screen cancels a pending redirect. Panels closing do not: TV Settings sends a
-            // window event for its last pane about 100 ms after the stock home is already up.
-            if (!stockHomePackage.equals(window) && isActivity(pkg, cls)) handler.removeCallbacks(stockHomeBack);
+            return;
         }
-    }
-
-    /** stock_home_redirect after STOCK_HOME_DELAY_MS, unless another app's screen came up meanwhile. */
-    private final Runnable stockHomeBack = this::redirectFromStockHome;
-    static final long STOCK_HOME_DELAY_MS = 150L;
-    /** The Google TV Assistant (voice search), which hands its results to the stock launcher. */
-    static final String ASSISTANT_PACKAGE = "com.google.android.katniss";
-    /** How long after the Assistant or a stock launcher deep link its home window still counts as opened on purpose. */
-    static final long DEEP_LINK_WINDOW_MS = 5_000L;
-    /** After the first stock home window opened on purpose, how long its repeats still count as the same opening. */
-    static final long DEEP_LINK_BURST_MS = 1_500L;
-
-    /** A window from the Assistant, or from the stock launcher itself (its deep link trampoline). */
-    static boolean opensStockHome(String pkg, String stockHomePackage) {
-        return ASSISTANT_PACKAGE.equals(pkg) || stockHomePackage.equals(pkg);
-    }
-
-    static boolean deepLinked(long now, long deepLinkUntil) {
-        return now < deepLinkUntil;
-    }
-
-    private boolean isActivity(CharSequence pkg, CharSequence cls) {
-        try {
-            getPackageManager().getActivityInfo(new ComponentName(pkg.toString(), cls.toString()), 0);
-            return true;
-        } catch (PackageManager.NameNotFoundException notAnActivity) {
-            return false;
-        }
-    }
-
-    /** A view or dialog of the stock launcher, not one of its activities: its home screen is still what is in front. */
-    private boolean isStockHomePanel(CharSequence pkg, CharSequence cls) {
-        return pkg != null && cls != null && stockHomePackage.contentEquals(pkg) && !isActivity(pkg, cls);
-    }
-
-    private boolean isOwnHome(CharSequence pkg, CharSequence cls) {
-        return pkg != null && cls != null && getPackageName().contentEquals(pkg)
-                && MainActivity.class.getName().contentEquals(cls);
-    }
-
-    /** stock_home_redirect: how long after a redirect the helper looks again, and how many times at most. */
-    static final long REDIRECT_RECHECK_MS = 1200L;
-    static final int REDIRECT_RECHECKS = 2;
-    private int rechecksLeft;
-    private boolean otherWindowSinceRedirect;
-    private final Runnable recheckRedirect = this::recheckRedirect;
-
-    /** stock_home_redirect: open this launcher, then look again shortly after. Google TV's launcherx restarts its
-     *  own home screen when it has been in the background for a while ("Background timeout reached, starting home
-     *  intent"), a few milliseconds after the Home key brought it up; that start can land just after the redirect
-     *  and before this launcher's window is active, and then no window event comes for it (Sony XR-55X90K). */
-    private void redirectFromStockHome() {
-        if (running != this) return; // the Home key's delayed post, after onDestroy
-        otherWindowSinceRedirect = false;
-        rechecksLeft = REDIRECT_RECHECKS;
-        openHome();
-        handler.removeCallbacks(recheckRedirect);
-        handler.postDelayed(recheckRedirect, REDIRECT_RECHECK_MS);
-    }
-
-    private void recheckRedirect() {
-        if (!redirectAgain(MainActivity.inFront, otherWindowSinceRedirect, rechecksLeft)) return;
-        rechecksLeft--;
-        openHome();
-        handler.postDelayed(recheckRedirect, REDIRECT_RECHECK_MS);
-    }
-
-    /** Again only while Home is not in front and nothing but the stock home or Home itself came up meanwhile. */
-    static boolean redirectAgain(boolean homeInFront, boolean otherWindowSince, int rechecksLeft) {
-        return !homeInFront && !otherWindowSince && rechecksLeft > 0;
+        // No "stock home came to the front, so send the owner back" here. PatchWall reaches the front for reasons
+        // that are not Home: Back out of a page it opened, Back out of 相册 / 电视管家, and the long press that
+        // raises the task switcher. Redirecting on those threw the owner out of every one of them. Home is
+        // recognised only by its own "homekey" broadcast, in homekeyCheck.
     }
 
     /** How long power_on_home stays armed after the screen turns on without a reboot. */
@@ -511,24 +532,23 @@ public class HomeKeyService extends AccessibilityService {
         return now < armedUntil;
     }
 
-    /** power_on_home: a key on Home hands the TV to the user too. With key_filter false this service sees no keys,
-     *  so an input picked from the Inputs menu was sent back to Home until the window ran out. */
-    static void keyOnHome() {
-        HomeKeyService service = running;
-        if (service == null) return;
-        service.powerOnUntil = 0;
-        // Home has the keys, so the redirect worked; what the key opens may send its window event late (an HDMI input).
-        service.handler.removeCallbacks(service.recheckRedirect);
-    }
+    /** true: the Restart row opens the TV settings About page instead of GLOBAL_ACTION_POWER_DIALOG (#4932).
+     *  MainActivity writes it from Config; false on this set. */
+    static boolean powerMenuViaSettings;
 
     /** The settings menu offers Restart only while this helper is bound: it opens the system power menu. */
     static boolean canOpenPowerMenu() {
         return running != null;
     }
 
+    /** A key reached the launcher window: the power_on_home arm window ends (the owner has the TV). */
+    static void keyOnHome() {
+        HomeKeyService service = running;
+        if (service != null) service.powerOnUntil = 0;
+    }
+
     /** The system power menu (Restart, and Power off where the firmware has it); the TV asks before it acts.
-     *  On firmware where GLOBAL_ACTION_POWER_DIALOG crashes SystemUI (e.g. SHIELD Android TV 11, #4932),
-     *  power_menu_via_settings opens com.android.tv.settings About page instead. */
+     *  On firmware where GLOBAL_ACTION_POWER_DIALOG crashes SystemUI (#4932), the settings About page opens instead. */
     static void openPowerMenu() {
         HomeKeyService service = running;
         if (service == null) return;
@@ -549,63 +569,107 @@ public class HomeKeyService extends AccessibilityService {
         return !liveTv.isEmpty() && pkg != null && liveTv.contentEquals(pkg) && now < armedUntil;
     }
 
-    /** How long after boot the first bind still counts as "at boot" for probeAtBoot. */
-    static final long BOOT_WINDOW_MS = 3 * 60 * 1000L;
+    /** How long after the bind the boot takeover keeps looking for the firmware home screen. The bind itself is
+     *  the "boot finished" signal, so counting from it is steadier than counting from uptime (this TV reports no
+     *  boot counter at all), and the window still covers a slow start-up. */
+    private static final long BOOT_WATCH_MS = 90 * 1000L;
 
-    /** stock_home_redirect at boot: the stock home is often on screen before Android binds this service, so no
-     *  window event for it arrives (#1116). Once per boot, open ProbeActivity: when it closes, whatever was in
-     *  front comes back and sends a window event, and onAccessibilityEvent covers it only if it is the stock home.
-     *  An HDMI input or an app that the TV resumed at boot is left alone. */
-    private void probeAtBoot() {
-        int boot = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, -1);
-        SharedPreferences prefs = getSharedPreferences("boot", MODE_PRIVATE);
-        if (!firstBindAfterBoot(boot, prefs.getInt("probe_boot", -1), SystemClock.elapsedRealtime())) return;
-        prefs.edit().putInt("probe_boot", boot).apply();
-        try {
-            startActivity(new Intent(this, ProbeActivity.class)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
-        } catch (ActivityNotFoundException | SecurityException ignored) {
-        }
+    private long bootWatchUntil;
+    private boolean bootChecked;
+
+    /** This TV's own home screen is the system home process (`mHomeProcess: com.mitv.tvhome`, run as uid 1000 by
+     *  the firmware), so a restart lands on PatchWall with nobody having pressed Home. Nothing redirects that
+     *  screen, which is why a reboot used to stay there. From the bind on, for the next minute and a half, the
+     *  one-second poll below takes the first chance to bring this launcher forward — but only when what is in
+     *  front really is PatchWall: an HDMI input, or an app the TV resumed by itself at boot, is left alone. */
+    private void bootTakeover() {
+        bootChecked = false;
+        bootWatchUntil = SystemClock.elapsedRealtime() + BOOT_WATCH_MS;
     }
 
-    static boolean firstBindAfterBoot(int boot, int lastBoot, long uptimeMs) {
-        return boot >= 0 && boot != lastBoot && uptimeMs < BOOT_WINDOW_MS;
-    }
-
-    /** The boot home activity named by the firmware's persist.service.homepage pair, or "" when it names
-     *  none for this stock package. The package property is the check, not the class prefix: a vendor
-     *  home class need not live under its package (Coocaa: com.coocaa.homepage.vast.HomePageActivity vs
-     *  com.tianci.movieplatform, #1351). */
-    static String bootHomeActivity(String homepagePkg, String homepageCls, String stockPackage) {
-        if (homepagePkg == null || homepageCls == null || stockPackage == null) return "";
-        if (homepagePkg.isEmpty() || homepageCls.isEmpty()) return "";
-        return homepagePkg.equals(stockPackage) ? homepageCls : "";
-    }
-
-    /** android.os.SystemProperties is hidden but readable; empty when this firmware refuses it. */
-    private static String systemProperty(String key) {
-        try {
-            Object value = Class.forName("android.os.SystemProperties")
-                    .getMethod("get", String.class).invoke(null, key);
-            return value == null ? "" : value.toString();
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
-            return "";
-        }
-    }
-
-    /** Lets the system see the key, so a long press still does what the firmware gives it. */
-    private static final long HOME_KEY_DELAY_MS = 250;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    /** stock_home_redirect on the Home key: when the stock home is already on screen (it came up at boot, before
-     *  Android bound this service), Home brings it up again with no window change, so the redirect above never
-     *  fires and the TV stays on the stock home until another app opens (#1116). A short press opens this
-     *  launcher shortly after the system has handled the key; a long press (Google TV's quick settings) is left
-     *  alone. Held time, not repeats: key repeats are made after accessibility filtering, so none arrive here. */
-    private void redirectHomeKey(KeyEvent event) {
-        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()
-                && isShortPress(event.getDownTime(), event.getEventTime(), ViewConfiguration.getLongPressTimeout())) {
-            handler.postDelayed(this::redirectFromStockHome, HOME_KEY_DELAY_MS);
+    /** One look per second at which activity moved to the front. Stops after a missing permission. */
+    private final Runnable foregroundCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (foregroundPollStopped) return;
+            handler.postDelayed(this, FOREGROUND_POLL_MS);
+            foregroundTicks++;
+            if (stockHome.isEmpty() || foregroundTicks % 30 == 1) refreshStockHomes();
+            if (stockHome.isEmpty()) return;
+            long[] at = new long[1];
+            String cls = newestForeground(at);
+            if (!bootChecked && SystemClock.elapsedRealtime() < bootWatchUntil) {
+                // Boot takeover, see bootTakeover. Any other screen in front means the TV was left on an input or
+                // on an app, so the owner is where they meant to be.
+                if (cls != null && isStockLauncher(cls)) {
+                    bootChecked = true;
+                    android.util.Log.i("TvHomeBoot", "takeover front=" + cls);
+                    stockHomePassthrough = false;
+                    openHome();
+                }
+                return;
+            }
+            if (stockHomePassthrough) {
+                // Stay as long as the owner is anywhere inside PatchWall: its home screen, or any page opened from
+                // there (details, 我的应用, …). Those pages are the same package under another class name, so the
+                // test has to be by package.
+                if (cls == null || isStockLauncher(cls)) return;
+                stockHomePassthrough = false;
+            }
+            // Nothing else here opens this launcher. PatchWall coming back to the front is not a Home press: it is
+            // what Back from a page it opened (a detail screen, 相册, 电视管家) does, and what the long press that
+            // shows the task switcher does. Treating it as Home bounced the owner out of both. The Home key itself
+            // is recognised by its own broadcast, in homekeyCheck, on a short press only.
+        }
+    };
+
+    private void refreshStockHomes() {
+        String pkg = stockHomePackage;
+        if (pkg == null || pkg.isEmpty()) return;
+        stockHome.clear();
+        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(pkg);
+        for (ResolveInfo ri : getPackageManager().queryIntentActivities(home, PackageManager.MATCH_DISABLED_COMPONENTS)) {
+            stockHome.add(ri.activityInfo.name);
+        }
+    }
+
+    /**
+     * True when this activity class belongs to the stock launcher: its Home activity itself, or any page it opens
+     * from there (details, 我的应用, …). Those pages are the same package under other class names, so the package
+     * prefix is what keeps a page change from reading as "the owner left PatchWall". Matched against the package
+     * seen in the usage event, never against a hard-coded class list, which would go stale on the next firmware.
+     */
+    private boolean isStockLauncher(String cls) {
+        if (cls == null || cls.isEmpty()) return false;
+        if (stockHome.contains(cls)) return true;
+        return !stockHomePackage.isEmpty() && cls.startsWith(stockHomePackage + ".");
+    }
+
+    /** Class name of the newest move to the front in the last few seconds, or null. */
+    private String newestForeground(long[] atOut) {
+        UsageStatsManager stats = (UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
+        if (stats == null) return null;
+        try {
+            long now = System.currentTimeMillis();
+            UsageEvents events = stats.queryEvents(now - FOREGROUND_LOOKBACK_MS, now);
+            if (events == null) return null;
+            UsageEvents.Event event = new UsageEvents.Event();
+            String cls = null;
+            long at = 0;
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event);
+                if (event.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND && event.getClassName() != null) {
+                    cls = event.getClassName();
+                    at = event.getTimeStamp();
+                }
+            }
+            atOut[0] = at;
+            return cls;
+        } catch (SecurityException denied) {
+            foregroundPollStopped = true;
+            return null;
         }
     }
 
@@ -613,20 +677,19 @@ public class HomeKeyService extends AccessibilityService {
         return upTime - downTime < longPressTimeout;
     }
 
-    /**
-     * home_long_press_home with an app_keys hold entry on Home and no tap entry, as "hold:KEYCODE_HOME:notifications":
-     * this helper keeps the tap, so it still opens Home, as a hold-only entry on the Settings key leaves the tap to
-     * Settings. Without the switch, or with a tap entry, the press is RemoteKeys' own.
-     */
-    static boolean holdOnlyHome(boolean homeLongPressHome, int keyCode, String tap, String hold) {
-        return homeLongPressHome && keyCode == KeyEvent.KEYCODE_HOME && tap == null && hold != null;
-    }
-
     private void openHome() {
+        if (stockHomePassthrough) return;
         Intent open = stockHomeStays() ? new Intent(this, MainActivity.class)
                 : new Intent(Intent.ACTION_MAIN).setPackage(getPackageName());
         startActivity(open.addCategory(Intent.CATEGORY_HOME)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+    }
+
+    /** Long-press Home: the full app list, including apps that are not on the desktop. */
+    private void openLibrary() {
+        startActivity(new Intent(this, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_OPEN_LIBRARY, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP));
     }
 
     /** stock_home_redirect while Android's Home is still the stock launcher (launcherx on Google TV outranks this
